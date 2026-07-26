@@ -1,0 +1,772 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <!-- 禁用缩放与手势，确保触控响应 -->
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>双人平板对战：极光光子竞技场</title>
+    <style>
+        /* 页面基础重置，消除边距与滚动条 */
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+            user-select: none; /* 禁止选中文本 */
+            -webkit-user-select: none;
+            -webkit-touch-callout: none; /* 禁用长按菜单 */
+        }
+        
+        html, body {
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background-color: #080911; /* 极深护眼夜空色 */
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            touch-action: none; /* 禁用浏览器默认手势（缩放、下拉刷新） */
+        }
+
+        /* 全屏 Canvas 容器 */
+        #gameCanvas {
+            display: block;
+            width: 100vw;
+            height: 100vh;
+            background-color: #080911;
+        }
+    </style>
+</head>
+<body>
+
+    <canvas id="gameCanvas"></canvas>
+
+<script>
+/**
+ * Web Audio API 音效合成器
+ */
+let audioCtx = null;
+
+function initAudio() {
+    if (!audioCtx) {
+        const AudioContext = window.AudioContext || window.webkitAudioContext;
+        if (AudioContext) {
+            audioCtx = new AudioContext();
+        }
+    }
+    if (audioCtx && audioCtx.state === 'suspended') {
+        audioCtx.resume();
+    }
+}
+
+// 击球音效（带有下潜音调的科技撞击声）
+function playPaddleHitSound(intensity = 1) {
+    if (!audioCtx) return;
+    try {
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+
+        osc.type = 'triangle';
+        const startFreq = 300 + Math.min(intensity * 100, 300);
+        osc.frequency.setValueAtTime(startFreq, audioCtx.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(60, audioCtx.currentTime + 0.08);
+
+        gain.gain.setValueAtTime(0.4, audioCtx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.08);
+
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+
+        osc.start();
+        osc.stop(audioCtx.currentTime + 0.08);
+    } catch(e) {}
+}
+
+// 撞墙音效（清脆的高频叮声）
+function playWallHitSound() {
+    if (!audioCtx) return;
+    try {
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(600, audioCtx.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(200, audioCtx.currentTime + 0.05);
+
+        gain.gain.setValueAtTime(0.2, audioCtx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.05);
+
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+
+        osc.start();
+        osc.stop(audioCtx.currentTime + 0.05);
+    } catch(e) {}
+}
+
+// 进球音效（三连升音阶）
+function playGoalSound() {
+    if (!audioCtx) return;
+    try {
+        const notes = [261.63, 329.63, 392.00, 523.25];
+        notes.forEach((freq, idx) => {
+            const osc = audioCtx.createOscillator();
+            const gain = audioCtx.createGain();
+            const startTime = audioCtx.currentTime + idx * 0.06;
+
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(freq, startTime);
+
+            gain.gain.setValueAtTime(0.3, startTime);
+            gain.gain.exponentialRampToValueAtTime(0.01, startTime + 0.12);
+
+            osc.connect(gain);
+            gain.connect(audioCtx.destination);
+
+            osc.start(startTime);
+            osc.stop(startTime + 0.12);
+        });
+    } catch(e) {}
+}
+
+/**
+ * 游戏核心 logic & 渲染引擎
+ */
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+
+// 游戏配置参数
+const CONFIG = {
+    winningScore: 7,         // 获胜目标分数
+    paddleRadiusRatio: 0.055,// 挡板半径占屏幕宽度的比例
+    ballRadiusRatio: 0.025,  // 小球半径占屏幕宽度的比例
+    maxBallSpeedRatio: 0.0176, // 小球最大速度限制（原速度80%）
+    minBallSpeedRatio: 0.0072, // 小球基础最小速度（原速度80%）
+    goalWidthRatio: 0.40,    // 龙门宽度占屏幕宽度的比例
+    shakeDuration: 12        // 进球画面震屏帧数
+};
+
+// 尺寸变量（响应式计算）
+let width = 0;
+let height = 0;
+let halfHeight = 0;
+let paddleRadius = 0;
+let ballRadius = 0;
+let goalWidth = 0;
+let goalLeft = 0;
+let goalRight = 0;
+
+// 画面震动效果
+let screenShake = 0;
+
+// 游戏状态
+let gameState = 'START'; // 'START', 'PLAYING', 'GAMEOVER'
+let winner = null;
+
+// 粒子系统数组
+let particles = [];
+let trailParticles = [];
+
+// 玩家数据（P1 在上方红方，P2 在下方蓝方）
+const p1 = {
+    id: 'p1',
+    x: 0,
+    y: 0,
+    vx: 0,
+    vy: 0,
+    lastX: 0,
+    lastY: 0,
+    score: 0,
+    color: '#ff2a6d', // 霓虹粉红
+    scoreRotation: Math.PI
+};
+
+const p2 = {
+    id: 'p2',
+    x: 0,
+    y: 0,
+    vx: 0,
+    vy: 0,
+    lastX: 0,
+    lastY: 0,
+    score: 0,
+    color: '#05d9e8', // 霓虹青蓝
+    scoreRotation: 0
+};
+
+// 小球数据
+const ball = {
+    x: 0,
+    y: 0,
+    vx: 0,
+    vy: 0,
+    speed: 0,
+    lastGlowColor: '#ffffff'
+};
+
+/**
+ * 创建粒子特效
+ */
+function createImpactParticles(x, y, color, count = 18, speedMult = 1) {
+    for (let i = 0; i < count; i++) {
+        const angle = Math.random() * Math.PI * 2;
+        const speed = (Math.random() * 5 + 2) * speedMult;
+        particles.push({
+            x: x,
+            y: y,
+            vx: Math.cos(angle) * speed,
+            vy: Math.sin(angle) * speed,
+            radius: Math.random() * 4 + 2,
+            color: color,
+            alpha: 1,
+            decay: Math.random() * 0.03 + 0.015
+        });
+    }
+}
+
+/**
+ * 更新粒子
+ */
+function updateParticles() {
+    for (let i = particles.length - 1; i >= 0; i--) {
+        const p = particles[i];
+        p.x += p.vx;
+        p.y += p.vy;
+        p.vx *= 0.96;
+        p.vy *= 0.96;
+        p.alpha -= p.decay;
+        if (p.alpha <= 0) {
+            particles.splice(i, 1);
+        }
+    }
+
+    if (gameState === 'PLAYING') {
+        trailParticles.push({
+            x: ball.x,
+            y: ball.y,
+            radius: ballRadius * 0.7,
+            color: ball.lastGlowColor,
+            alpha: 0.6
+        });
+    }
+
+    for (let i = trailParticles.length - 1; i >= 0; i--) {
+        const tp = trailParticles[i];
+        tp.radius *= 0.88;
+        tp.alpha -= 0.04;
+        if (tp.alpha <= 0 || tp.radius < 0.5) {
+            trailParticles.splice(i, 1);
+        }
+    }
+}
+
+/**
+ * 初始化与尺寸计算
+ */
+function resize() {
+    width = window.innerWidth;
+    height = window.innerHeight;
+    canvas.width = width;
+    canvas.height = height;
+
+    halfHeight = height / 2;
+    paddleRadius = width * CONFIG.paddleRadiusRatio;
+    ballRadius = width * CONFIG.ballRadiusRatio;
+
+    goalWidth = width * CONFIG.goalWidthRatio;
+    goalLeft = (width - goalWidth) / 2;
+    goalRight = goalLeft + goalWidth;
+
+    if (gameState === 'START') {
+        resetPositions();
+    }
+}
+
+/**
+ * 重置角色与小球
+ */
+function resetPositions(scorer = null) {
+    p1.x = width / 2;
+    p1.y = halfHeight / 2;
+    p1.lastX = p1.x;
+    p1.lastY = p1.y;
+    p1.vx = 0;
+    p1.vy = 0;
+
+    p2.x = width / 2;
+    p2.y = halfHeight + halfHeight / 2;
+    p2.lastX = p2.x;
+    p2.lastY = p2.y;
+    p2.vx = 0;
+    p2.vy = 0;
+
+    ball.x = width / 2;
+    ball.y = halfHeight;
+
+    const baseSpeed = width * CONFIG.minBallSpeedRatio;
+    const angleX = (Math.random() - 0.5) * 0.8;
+    
+    let dirY = 1;
+    if (scorer === 'p1') dirY = 1;
+    else if (scorer === 'p2') dirY = -1;
+    else dirY = Math.random() > 0.5 ? 1 : -1;
+
+    ball.vx = baseSpeed * angleX;
+    ball.vy = baseSpeed * dirY;
+    ball.lastGlowColor = '#ffffff';
+}
+
+/**
+ * 限制玩家半屏移动
+ */
+function clampPaddlePosition(player) {
+    player.x = Math.max(paddleRadius, Math.min(width - paddleRadius, player.x));
+
+    if (player.id === 'p1') {
+        player.y = Math.max(paddleRadius, Math.min(halfHeight - paddleRadius, player.y));
+    } else {
+        player.y = Math.max(halfHeight + paddleRadius, Math.min(height - paddleRadius, player.y));
+    }
+}
+
+/**
+ * 触控响应
+ */
+function handleTouch(e) {
+    e.preventDefault();
+    initAudio(); // 用户第一次触摸屏幕时解锁音频引擎
+
+    if (gameState === 'GAMEOVER') {
+        if (e.touches.length > 0) {
+            p1.score = 0;
+            p2.score = 0;
+            gameState = 'PLAYING';
+            resetPositions();
+        }
+        return;
+    }
+
+    if (gameState === 'START' && e.touches.length > 0) {
+        gameState = 'PLAYING';
+    }
+
+    const rect = canvas.getBoundingClientRect();
+    const activeTouches = Array.from(e.touches);
+
+    activeTouches.forEach(touch => {
+        const touchX = touch.clientX - rect.left;
+        const touchY = touch.clientY - rect.top;
+
+        if (touchY < halfHeight) {
+            p1.lastX = p1.x;
+            p1.lastY = p1.y;
+            p1.x = touchX;
+            p1.y = touchY;
+            p1.vx = p1.x - p1.lastX;
+            p1.vy = p1.y - p1.lastY;
+            clampPaddlePosition(p1);
+        } else {
+            p2.lastX = p2.x;
+            p2.lastY = p2.y;
+            p2.x = touchX;
+            p2.y = touchY;
+            p2.vx = p2.x - p2.lastX;
+            p2.vy = p2.y - p2.lastY;
+            clampPaddlePosition(p2);
+        }
+    });
+}
+
+window.addEventListener('touchstart', handleTouch, { passive: false });
+window.addEventListener('touchmove', handleTouch, { passive: false });
+window.addEventListener('touchend', handleTouch, { passive: false });
+window.addEventListener('resize', resize);
+
+/**
+ * 物理运算
+ */
+function updatePhysics() {
+    if (gameState !== 'PLAYING') return;
+
+    ball.x += ball.vx;
+    ball.y += ball.vy;
+
+    // 左右墙反弹
+    if (ball.x - ballRadius <= 0) {
+        ball.x = ballRadius;
+        ball.vx *= -1;
+        createImpactParticles(ball.x, ball.y, '#00ffcc', 8);
+        playWallHitSound(); // 播放撞墙音效
+    } else if (ball.x + ballRadius >= width) {
+        ball.x = width - ballRadius;
+        ball.vx *= -1;
+        createImpactParticles(ball.x, ball.y, '#00ffcc', 8);
+        playWallHitSound(); // 播放撞墙音效
+    }
+
+    // 顶部（顶墙+进球）
+    if (ball.y - ballRadius <= 0) {
+        if (ball.x >= goalLeft && ball.x <= goalRight) {
+            p2.score++;
+            screenShake = CONFIG.shakeDuration;
+            createImpactParticles(ball.x, 0, p2.color, 45, 1.8);
+            playGoalSound(); // 播放进球音效
+            checkWinCondition('P2 (蓝方)');
+            resetPositions('p1');
+            return;
+        } else {
+            ball.y = ballRadius;
+            ball.vy *= -1;
+            createImpactParticles(ball.x, ball.y, '#ffffff', 10);
+            playWallHitSound(); // 播放撞墙音效
+        }
+    }
+
+    // 底部（底墙+进球）
+    if (ball.y + ballRadius >= height) {
+        if (ball.x >= goalLeft && ball.x <= goalRight) {
+            p1.score++;
+            screenShake = CONFIG.shakeDuration;
+            createImpactParticles(ball.x, height, p1.color, 45, 1.8);
+            playGoalSound(); // 播放进球音效
+            checkWinCondition('P1 (红方)');
+            resetPositions('p2');
+            return;
+        } else {
+            ball.y = height - ballRadius;
+            ball.vy *= -1;
+            createImpactParticles(ball.x, ball.y, '#ffffff', 10);
+            playWallHitSound(); // 播放撞墙音效
+        }
+    }
+
+    checkPaddleCollision(p1);
+    checkPaddleCollision(p2);
+}
+
+/**
+ * 挡板碰撞
+ */
+function checkPaddleCollision(player) {
+    const dx = ball.x - player.x;
+    const dy = ball.y - player.y;
+    const distance = Math.hypot(dx, dy);
+    const minDistance = paddleRadius + ballRadius;
+
+    if (distance < minDistance) {
+        const nx = dx / (distance || 1);
+        const ny = dy / (distance || 1);
+
+        ball.x = player.x + nx * minDistance;
+        ball.y = player.y + ny * minDistance;
+
+        const kx = ball.vx - player.vx;
+        const ky = ball.vy - player.vy;
+        const p = 2 * (nx * kx + ny * ky);
+
+        ball.vx = ball.vx - p * nx + player.vx * 0.35;
+        ball.vy = ball.vy - p * ny + player.vy * 0.35;
+
+        const maxSpeed = width * CONFIG.maxBallSpeedRatio;
+        const minSpeed = width * CONFIG.minBallSpeedRatio;
+        const currentSpeed = Math.hypot(ball.vx, ball.vy);
+
+        if (currentSpeed > maxSpeed) {
+            ball.vx = (ball.vx / currentSpeed) * maxSpeed;
+            ball.vy = (ball.vy / currentSpeed) * maxSpeed;
+        } else if (currentSpeed < minSpeed) {
+            ball.vx = (ball.vx / currentSpeed) * minSpeed;
+            ball.vy = (ball.vy / currentSpeed) * minSpeed;
+        }
+
+        ball.lastGlowColor = player.color;
+        createImpactParticles(ball.x, ball.y, player.color, 20, 1.1);
+        
+        // 播放击球音效（传入当前球速系数调节音调）
+        playPaddleHitSound(currentSpeed / minSpeed);
+    }
+}
+
+/**
+ * 胜负检查
+ */
+function checkWinCondition(winnerName) {
+    if (p1.score >= CONFIG.winningScore || p2.score >= CONFIG.winningScore) {
+        gameState = 'GAMEOVER';
+        winner = winnerName;
+    }
+}
+
+/**
+ * 主渲染
+ */
+function draw() {
+    ctx.save();
+
+    if (screenShake > 0) {
+        const rx = (Math.random() - 0.5) * 12;
+        const ry = (Math.random() - 0.5) * 12;
+        ctx.translate(rx, ry);
+        screenShake--;
+    }
+
+    ctx.fillStyle = '#080911';
+    ctx.fillRect(0, 0, width, height);
+
+    drawFieldGrid();
+    drawCenterCourt();
+    drawGoals();
+    drawParticles();
+
+    drawScoreBoard(p1, 90);
+    drawScoreBoard(p2, height - 90);
+
+    drawPaddle(p1);
+    drawPaddle(p2);
+    drawBall();
+
+    if (gameState === 'START') {
+        drawOverlay('极光足球对战', '将球射入对方龙门得分 | 双方点击开始');
+    } else if (gameState === 'GAMEOVER') {
+        drawOverlay(`${winner} 夺得冠军!`, '点击任意区域再战一局');
+    }
+
+    ctx.restore();
+}
+
+/**
+ * 背景网格
+ */
+function drawFieldGrid() {
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.03)';
+    ctx.lineWidth = 1;
+    const step = 40;
+    for (let x = 0; x < width; x += step) {
+        ctx.beginPath();
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, height);
+        ctx.stroke();
+    }
+    for (let y = 0; y < height; y += step) {
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(width, y);
+        ctx.stroke();
+    }
+    ctx.restore();
+}
+
+/**
+ * 中圈中线
+ */
+function drawCenterCourt() {
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.2)';
+    ctx.lineWidth = 3;
+    ctx.setLineDash([10, 10]);
+    ctx.beginPath();
+    ctx.moveTo(0, halfHeight);
+    ctx.lineTo(width, halfHeight);
+    ctx.stroke();
+
+    ctx.setLineDash([]);
+    ctx.beginPath();
+    ctx.arc(width / 2, halfHeight, width * 0.15, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.12)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.restore();
+}
+
+/**
+ * 绘制龙门
+ */
+function drawGoals() {
+    const goalDepth = 25;
+    ctx.save();
+
+    // 上方龙门
+    ctx.fillStyle = 'rgba(255, 42, 109, 0.15)';
+    ctx.fillRect(0, 0, goalLeft, 8);
+    ctx.fillRect(goalRight, 0, width - goalRight, 8);
+
+    ctx.shadowColor = p1.color;
+    ctx.shadowBlur = 20;
+    ctx.fillStyle = 'rgba(255, 42, 109, 0.2)';
+    ctx.fillRect(goalLeft, 0, goalWidth, goalDepth);
+
+    ctx.strokeStyle = p1.color;
+    ctx.lineWidth = 5;
+    ctx.strokeRect(goalLeft, 0, goalWidth, goalDepth);
+
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(goalLeft, goalDepth, 7, 0, Math.PI * 2);
+    ctx.arc(goalRight, goalDepth, 7, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 下方龙门
+    ctx.fillStyle = 'rgba(5, 217, 232, 0.15)';
+    ctx.fillRect(0, height - 8, goalLeft, 8);
+    ctx.fillRect(goalRight, height - 8, width - goalRight, 8);
+
+    ctx.shadowColor = p2.color;
+    ctx.shadowBlur = 20;
+    ctx.fillStyle = 'rgba(5, 217, 232, 0.2)';
+    ctx.fillRect(goalLeft, height - goalDepth, goalWidth, goalDepth);
+
+    ctx.strokeStyle = p2.color;
+    ctx.lineWidth = 5;
+    ctx.strokeRect(goalLeft, height - goalDepth, goalWidth, goalDepth);
+
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(goalLeft, height - goalDepth, 7, 0, Math.PI * 2);
+    ctx.arc(goalRight, height - goalDepth, 7, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+}
+
+/**
+ * 绘制粒子
+ */
+function drawParticles() {
+    ctx.save();
+    trailParticles.forEach(tp => {
+        ctx.globalAlpha = tp.alpha;
+        ctx.fillStyle = tp.color;
+        ctx.beginPath();
+        ctx.arc(tp.x, tp.y, tp.radius, 0, Math.PI * 2);
+        ctx.fill();
+    });
+
+    particles.forEach(p => {
+        ctx.globalAlpha = p.alpha;
+        ctx.shadowColor = p.color;
+        ctx.shadowBlur = 10;
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
+        ctx.fill();
+    });
+    ctx.restore();
+}
+
+/**
+ * 绘制计分板
+ */
+function drawScoreBoard(player, yPos) {
+    ctx.save();
+    ctx.translate(width / 2, yPos);
+    ctx.rotate(player.scoreRotation);
+
+    const boxWidth = 90;
+    const boxHeight = 55;
+    ctx.fillStyle = 'rgba(15, 18, 32, 0.9)';
+    ctx.strokeStyle = player.color;
+    ctx.lineWidth = 3;
+    ctx.shadowColor = player.color;
+    ctx.shadowBlur = 12;
+
+    ctx.beginPath();
+    ctx.roundRect(-boxWidth / 2, -boxHeight / 2, boxWidth, boxHeight, 12);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 38px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(player.score.toString(), 0, 2);
+
+    ctx.restore();
+}
+
+/**
+ * 绘制挡板
+ */
+function drawPaddle(player) {
+    ctx.save();
+    ctx.shadowColor = player.color;
+    ctx.shadowBlur = 22;
+
+    ctx.fillStyle = player.color;
+    ctx.beginPath();
+    ctx.arc(player.x, player.y, paddleRadius, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.arc(player.x, player.y, paddleRadius * 0.55, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(player.x, player.y, paddleRadius * 0.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+}
+
+/**
+ * 绘制小球
+ */
+function drawBall() {
+    ctx.save();
+    ctx.shadowColor = ball.lastGlowColor;
+    ctx.shadowBlur = 25;
+
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(ball.x, ball.y, ballRadius, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = ball.lastGlowColor;
+    ctx.beginPath();
+    ctx.arc(ball.x, ball.y, ballRadius * 0.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+}
+
+/**
+ * 绘制蒙层
+ */
+function drawOverlay(title, subtitle) {
+    ctx.save();
+    ctx.fillStyle = 'rgba(8, 9, 17, 0.88)';
+    ctx.fillRect(0, 0, width, height);
+
+    ctx.fillStyle = '#ffffff';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    ctx.shadowColor = '#00ffcc';
+    ctx.shadowBlur = 15;
+    ctx.font = 'bold 34px sans-serif';
+    ctx.fillText(title, width / 2, halfHeight - 20);
+
+    ctx.shadowBlur = 0;
+    ctx.font = '15px sans-serif';
+    ctx.fillStyle = '#8e9aaf';
+    ctx.fillText(subtitle, width / 2, halfHeight + 30);
+    ctx.restore();
+}
+
+/**
+ * 循环引擎
+ */
+function gameLoop() {
+    updateParticles();
+    updatePhysics();
+    draw();
+    requestAnimationFrame(gameLoop);
+}
+
+// 启动
+resize();
+requestAnimationFrame(gameLoop);
+</script>
+
+</body>
+</html>
